@@ -16,6 +16,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import {
   MAX_FILES,
+  MAX_TEXT_BYTES,
   buildReport,
   buildSarif,
   filterBaseline,
@@ -90,6 +91,7 @@ try {
 }
 
 let files
+let stagedEntries
 if (staged) {
   try {
     const out = execFileSync(
@@ -97,7 +99,22 @@ if (staged) {
       ['-C', target, 'diff', '--cached', '--name-only', '--diff-filter=ACMR', '-z'],
       { encoding: 'utf8' },
     )
-    files = out.split('\0').filter(Boolean).map((relPath) => path.join(target, relPath)).filter((f) => fs.existsSync(f))
+    stagedEntries = new Map()
+    for (const relPath of out.split('\0').filter(Boolean)) {
+      const file = path.join(target, relPath)
+      // Freeze the index's object identity; do not hold every staged file in memory.
+      const oid = execFileSync('git', ['-C', target, 'rev-parse', '--verify', ':' + relPath], { encoding: 'utf8' }).trim()
+      if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(oid)) throw new Error('Invalid staged object ID')
+      const size = Number(execFileSync('git', ['-C', target, 'cat-file', '-s', oid], { encoding: 'utf8' }).trim())
+      if (!Number.isSafeInteger(size) || size < 0) throw new Error('Invalid staged blob size')
+      const read = () => {
+        const bytes = execFileSync('git', ['-C', target, 'cat-file', 'blob', oid], { maxBuffer: MAX_TEXT_BYTES + 1024 })
+        if (bytes.length !== size) throw new Error('Staged blob size changed')
+        return bytes
+      }
+      stagedEntries.set(file, { size, read })
+    }
+    files = [...stagedEntries.keys()]
   } catch (err) {
     console.error(`--staged requires a git repository: ${err.message}`)
     process.exit(2)
@@ -112,9 +129,10 @@ const rawHits = scanSecrets(target, files, {
   fingerprint: true,
   extraPatterns: auditConfig.extraPatterns,
   ignoreKinds: auditConfig.ignoreKinds,
+  stagedEntries,
 })
-const entropyHits = enableEntropy ? scanHighEntropy(target, files, { threshold: entropyThreshold, redact }) : []
-const leaks = scanLeaks(target, files, 40)
+const entropyHits = enableEntropy ? scanHighEntropy(target, files, { threshold: entropyThreshold, redact, stagedEntries }) : []
+const leaks = scanLeaks(target, files, 40, { redact, stagedEntries, extraPatterns: auditConfig.extraPatterns })
 
 if (writeBaselinePath) {
   const baseline = {
@@ -149,9 +167,10 @@ const secrets = {
 // Preserve baseline fingerprints for SARIF partialFingerprints
 const sarifHits = activeWithFp
 
-const reportText = buildReport(target, files, { largeFileMB: 5, maxFindings: 40, redact })
-const rawVerdict = /verdict: ([A-Z-]+)/.exec(reportText)?.[1] ?? 'UNKNOWN'
-const verdict = rawVerdict === 'BLOCK' && activeHits.length === 0 ? (reportText.includes('missing ') && /missing [^,]+,/.test(reportText) ? 'NEEDS-WORK' : 'OK') : rawVerdict
+const reportText = buildReport(target, files, {
+  largeFileMB: 5, maxFindings: 40, redact, secretHits: activeHits, leakHits: leaks, stagedEntries,
+})
+const verdict = /verdict: ([A-Z-]+)/.exec(reportText)?.[1] ?? 'UNKNOWN'
 
 if (format === 'sarif') {
   console.log(JSON.stringify(buildSarif({ secrets: sarifHits, leaks: [...leaks, ...entropyHits] }), null, 2))

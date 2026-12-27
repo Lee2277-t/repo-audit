@@ -143,3 +143,45 @@ describe('gitleaks-inspired CI features', () => {
     assert.ok(!res.stdout.includes(highEntropy))
   })
 })
+
+test('--staged checks index bytes when the working copy has changed', () => {
+  const root = tmpRepo({ ...BASE_FILES, 'candidate.env': 'KEY=' + FAKE_KEY })
+  assert.equal(spawnSync('git', ['init', '-q'], { cwd: root }).status, 0)
+  assert.equal(spawnSync('git', ['add', 'candidate.env'], { cwd: root }).status, 0)
+  fs.writeFileSync(path.join(root, 'candidate.env'), 'CLEAN')
+  let res = runCli([root, '--staged', '--redact', '--format', 'json'])
+  assert.equal(res.status, 1)
+  assert.equal(JSON.parse(res.stdout).credentialHits, 1)
+  assert.equal(spawnSync('git', ['add', 'candidate.env'], { cwd: root }).status, 0)
+  fs.writeFileSync(path.join(root, 'candidate.env'), 'KEY=' + FAKE_KEY)
+  res = runCli([root, '--staged', '--redact', '--format', 'json'])
+  assert.equal(res.status, 0)
+  assert.equal(JSON.parse(res.stdout).credentialHits, 0)
+})
+
+test('a custom-only credential match blocks the gate and text/JSON agree', () => {
+  const root = tmpRepo({
+    ...BASE_FILES,
+    '.repo-audit.json': JSON.stringify({ extraSecretPatterns: [{ name: 'Synthetic', pattern: 'SYNTHETIC_TOKEN_[A-Za-z0-9]{16,}' }] }),
+    'candidate.env': 'SYNTHETIC_TOKEN_' + 'x'.repeat(20),
+  })
+  const res = runCli([root, '--redact', '--format', 'json'])
+  assert.equal(res.status, 1)
+  const data = JSON.parse(res.stdout)
+  assert.equal(data.credentialHits, 1)
+  assert.equal(data.verdict, 'BLOCK')
+  const text = runCli([root, '--redact'])
+  assert.equal(text.status, 1)
+  assert.match(text.stdout, /verdict: BLOCK/)
+})
+
+test('redacted text and SARIF never include adjacent credential snippets', () => {
+  const other = 'ghp_' + 'b'.repeat(36)
+  const root = tmpRepo({ ...BASE_FILES, 'candidate.txt': FAKE_KEY + ' C:\\Users\\SyntheticFixture\\file ' + other })
+  for (const format of ['text', 'sarif']) {
+    const res = runCli([root, '--redact', '--format', format])
+    assert.equal(res.status, 1)
+    assert.ok(!res.stdout.includes(FAKE_KEY))
+    assert.ok(!res.stdout.includes(other))
+  }
+})
